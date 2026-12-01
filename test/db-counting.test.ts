@@ -6,6 +6,7 @@ import { OperationalReportService } from '../src/reports/operational/operational
 import { operationalReportFromGroups } from '../src/reports/operational/operational-report';
 import { DemandForecastService } from '../src/reports/forecasting/demand-forecast.service';
 import { forecastWindow } from '../src/reports/forecasting/forecast-engine';
+import { PeriodicReportService } from '../src/reports/periodic/periodic-report.service';
 
 const config = { get: () => undefined } as never;
 
@@ -110,4 +111,54 @@ test('Demand forecast: bookings come grouped from the database and assignments o
   assert.deepEqual(dashboard.resources.basis.totals, { trucks: 3, drivers: 3, helpers: 6 });
   assert.equal(dashboard.resources.basis.totalBookings, 5);
   assert.equal(dashboard.resources.basis.fromAssignments, 3);
+});
+
+// covers: spec bms/0036 (the Admin Reports page's Daily and Monthly reports, counted in the analytics database)
+
+test('Daily Report: today\'s bookings, payments by method and completed-through-sales come from three queries', async () => {
+  const { prisma, queries } = fakeDatabase((sql) => {
+    if (sql.includes('FILTER')) return [{ cash: '1500.50', bdo: '0', gcash: '2000', xendit: '0' }];
+    if (sql.includes('DISTINCT')) return [{ id: 'b2' }];
+    return [{ id: 'b1', bookingId: 'WL-1', bookingNo: 'BN-1', client: 'A', service: 'Lipat Bahay', preferredTime: '8:00 AM', status: 'For Plotting', amount: '4500.00' }];
+  });
+  const report = await new PeriodicReportService(prisma as never).daily({ serviceId: 'Lipat Bahay', vehicleId: 'All' }, new Date('2026-11-30T17:30:00Z'));
+  assert.equal(report.today, '2026-12-01', 'today is Manila\'s');
+  assert.equal(report.bookings[0].amount, 4500);
+  assert.deepEqual(report.payments, { cash: 1500.5, bdo: 0, gcash: 2000, xendit: 0 });
+  assert.deepEqual(report.completedFromSales, ['b2']);
+  assert.equal(queries.length, 3);
+  assert.ok(queries.every((sql) => sql.includes('AND b.service = ') && !sql.includes('sb.vehicle_id::text =')), 'the Services filter is exact; "All" adds no filter');
+});
+
+test('Monthly Report: trips, upcoming, statuses and sales are added up from grouped rows', async () => {
+  const { prisma } = fakeDatabase((sql) => {
+    if (sql.includes('per_booking')) return [
+      { month: '2026-10', revenue: '1000', cash: '1000', bdo: '0', gcash: '0', xendit: '0', paidTrips: 1 },
+      { month: '2026-11', revenue: '2500.25', cash: '0', bdo: '500', gcash: '1000', xendit: '0', paidTrips: 2 },
+    ];
+    if (sql.includes('HAVING')) return [{ paidTrips: 3 }];
+    return [
+      { month: '2026-11', service: 'Lipat Bahay', status: 'Completed', arrived: true, count: 4, latest: new Date('2026-11-01') },
+      { month: '2026-11', service: 'Corporate Delivery', status: 'Completed', arrived: true, count: 2, latest: new Date('2026-11-20') },
+      { month: '2026-10', service: 'Lipat Bahay', status: 'Cancelled', arrived: true, count: 3, latest: new Date('2026-10-01') },
+      { month: '2026-12', service: 'Lipat Bahay', status: 'For Plotting', arrived: false, count: 5, latest: new Date('2026-11-28') },
+    ];
+  });
+  const report = await new PeriodicReportService(prisma as never).monthly({ from: '2026-01-01', to: '2026-12-31' }, new Date('2026-12-01T04:00:00Z'));
+  assert.deepEqual(report.trips.byMonth, { '2026-11': 6 }, 'cancelled and not-yet-arrived bookings are not trips');
+  assert.equal(report.trips.total, 6);
+  assert.equal(report.trips.upcoming, 5);
+  // The service whose newest trip is newest comes first, as the page met them in the newest-first list
+  assert.deepEqual(report.trips.byService, [{ name: 'Corporate Delivery', value: 2 }, { name: 'Lipat Bahay', value: 4 }]);
+  assert.deepEqual(report.statuses.sort((a, b) => a.status.localeCompare(b.status)), [
+    { status: 'Cancelled', count: 3 }, { status: 'Completed', count: 6 }, { status: 'For Plotting', count: 5 },
+  ]);
+  assert.deepEqual(report.sales.total, { revenue: 3500.25, cash: 1000, bdo: 500, gcash: 1000, xendit: 0, paidTrips: 3 });
+});
+
+test('Monthly Report: the period must be in order and at most 24 months', async () => {
+  const service = new PeriodicReportService(fakeDatabase(() => []).prisma as never);
+  await assert.rejects(service.monthly({ from: '2026-12-01', to: '2026-01-01' }));
+  await assert.rejects(service.monthly({ from: '2024-01-01', to: '2026-02-28' }));
+  await service.monthly({ from: '2025-01-01', to: '2026-12-31' });
 });

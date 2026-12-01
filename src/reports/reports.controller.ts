@@ -8,6 +8,8 @@ import { SaveForecastDto } from './dto/save-forecast.dto';
 import { BmsAdminGuard } from '../auth/guards/bms-admin.guard';
 import { OperationalReportService } from './operational/operational-report.service';
 import { OperationalReportQueryDto } from './operational/operational-report.dto';
+import { PeriodicReportService } from './periodic/periodic-report.service';
+import { DailyReportQueryDto, MonthlyReportQueryDto } from './periodic/periodic-report.dto';
 
 @Controller('reports')
 @UseGuards(JwtAuthGuard)
@@ -16,7 +18,22 @@ export class ReportsController {
     private readonly reportsService: ReportsService,
     private readonly demandForecast: DemandForecastService,
     private readonly operational: OperationalReportService,
+    private readonly periodic: PeriodicReportService,
   ) {}
+
+  /** Daily Report (spec bms/0036): today's bookings, verified payments and jobs completed through today's sales. */
+  @Get('daily')
+  @UseGuards(BmsAdminGuard)
+  daily(@Query() query: DailyReportQueryDto) {
+    return this.periodic.daily(query);
+  }
+
+  /** Monthly Report (spec bms/0036): trips, sales and booking statuses by month, for a period and filters. */
+  @Get('monthly')
+  @UseGuards(BmsAdminGuard)
+  monthly(@Query() query: MonthlyReportQueryDto) {
+    return this.periodic.monthly(query);
+  }
 
   /** Operational Report: totals, closed jobs per month and jobs per vehicle for a date range and filters. */
   @Get('operational')
