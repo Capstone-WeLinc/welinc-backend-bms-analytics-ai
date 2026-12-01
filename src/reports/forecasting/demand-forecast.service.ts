@@ -1,11 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import Groq from 'groq-sdk';
 import { PrismaService } from '../../shared/prisma.service';
 import { ReportStorage } from '../../shared/report-storage.service';
 import type { ForecastDto } from '../dto/forecast.dto';
 import {
-  HALF_LIFE_DAYS, SERVICE_TYPES, WEEKDAY_NAMES, addDays, backtest, crewRequirement, dailyCounts, daysBetween, demandLevel, errorMetrics,
+  HALF_LIFE_DAYS, SERVICE_TYPES, WEEKDAY_NAMES, addDays, backtest, dailyCounts, daysBetween, demandLevel, errorMetrics,
   fitModel, forecastWindow, mapServiceType, peakDay, peakWeek, percentChange, predict, round1, sevenDayBlocks, weekday,
   type ServiceType,
 } from './forecast-engine';
@@ -20,13 +21,23 @@ const LIMITED_HISTORY_DAYS = 60;
 const LIMITED_HISTORY_BOOKINGS = 30;
 const MIN_BOOKINGS_FOR_LEVEL = 5;
 
-type BookingRow = {
-  id: string; service: string; service_type: string | null; date: string; status: string; notes: string | null;
-  scheduledBooking: { vehicleId: string | null; driverId: string | null; helperIds: string[] } | null;
+/**
+ * Bookings counted in the database by everything the forecast looks at (spec bms/0034): the
+ * service date, the service names, whether it was cancelled, and its crew (see crewRequirement).
+ */
+type BookingGroup = {
+  day: string; service: string; service_type: string | null; cancelled: boolean;
+  source: 'assignment' | 'booking-notes' | null; drivers: string | null; helpers: string | null; count: number;
 };
 
+/**
+ * crewRequirement's booking-notes rule in PostgreSQL: "Welinc service resource: <truck>: N DRIVERS + M HELPERS".
+ * [0-9] rather than \d keeps the numbers to ASCII digits, as in JavaScript.
+ */
+const CREW_NOTE_PATTERN = String.raw`Welinc service resource:\s*[^:\n]+:\s*([0-9]+)\s*DRIVERS?\s*\+\s*([0-9]+)\s*HELPERS?`;
+const sum = (groups: { count: number }[]) => groups.reduce((total, group) => total + group.count, 0);
+
 const manilaToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' });
-const isCancelled = (status: string) => /cancel/i.test(status ?? '');
 const fmt = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 
 @Injectable()
@@ -120,36 +131,29 @@ export class DemandForecastService {
     const garageFilter = dto.garage && dto.garage !== 'All' ? dto.garage : null;
 
     const [rows, resourceData] = await Promise.all([
-      this.prisma.booking.findMany({
-        where: {
-          deleted_at: null,
-          date: { gte: fetchStart, lte: `${window.end}T23:59:59.999Z` },
-          ...(vehicleFilter || garageFilter ? { scheduledBooking: { is: { ...(vehicleFilter ? { vehicleId: vehicleFilter } : {}), ...(garageFilter ? { garage: garageFilter } : {}) } } } : {}),
-        },
-        select: { id: true, service: true, service_type: true, date: true, status: true, notes: true, scheduledBooking: { select: { vehicleId: true, driverId: true, helperIds: true } } },
-      }) as Promise<BookingRow[]>,
-      this.loadResources(authorization),
+      this.bookingGroups(fetchStart, `${window.end}T23:59:59.999Z`, vehicleFilter, garageFilter),
+      this.loadResources(authorization, window.start, window.end),
     ]);
 
     const canonicalFilter = serviceFilter ? mapServiceType(serviceFilter, null) : null;
-    const matchesService = (row: BookingRow) => !serviceFilter
+    const matchesService = (row: BookingGroup) => !serviceFilter
       || (canonicalFilter ? mapServiceType(row.service_type, row.service) === canonicalFilter : row.service === serviceFilter);
-    const active = rows.filter((row) => !isCancelled(row.status));
-    const bookings = active.filter(matchesService).map((row) => ({ ...row, day: String(row.date).slice(0, 10) }));
-    const cancelledExcluded = rows.filter((row) => isCancelled(row.status) && matchesService(row)).length;
+    const active = rows.filter((row) => !row.cancelled);
+    const bookings = active.filter(matchesService);
+    const cancelledExcluded = sum(rows.filter((row) => row.cancelled && matchesService(row)));
 
     // The system has no records before its first booking, so those days are not counted as zero demand.
-    const firstBooking = active.map((row) => String(row.date).slice(0, 10)).sort()[0] ?? null;
+    const firstBooking = active.map((row) => row.day).sort()[0] ?? null;
     const trainingStart = firstBooking ? [historyStart, firstBooking].sort()[1] : null;
     const trainingEnd = [historyEnd, today].sort()[0];
     const hasWindow = Boolean(trainingStart && trainingStart <= trainingEnd);
     const inTraining = hasWindow ? bookings.filter((b) => b.day >= trainingStart! && b.day <= trainingEnd) : [];
-    const history = hasWindow ? dailyCounts(inTraining.map((b) => b.day), trainingStart!, trainingEnd) : [];
+    const history = hasWindow ? dailyCounts(inTraining.flatMap((b) => Array<string>(b.count).fill(b.day)), trainingStart!, trainingEnd) : [];
     const model = fitModel(history);
-    const historicalBookings = bookings.filter((b) => b.day >= historyStart && b.day <= historyEnd).length;
+    const historicalBookings = sum(bookings.filter((b) => b.day >= historyStart && b.day <= historyEnd));
 
     const bookedInWindow = new Map<string, number>();
-    bookings.filter((b) => b.day >= window.start && b.day <= window.end).forEach((b) => bookedInWindow.set(b.day, (bookedInWindow.get(b.day) ?? 0) + 1));
+    bookings.filter((b) => b.day >= window.start && b.day <= window.end).forEach((b) => bookedInWindow.set(b.day, (bookedInWindow.get(b.day) ?? 0) + b.count));
     const alreadyBooked = [...bookedInWindow.values()].reduce((sum, n) => sum + n, 0);
     // Bookings already on the calendar are known demand: a day is never forecast below them.
     // Each day is rounded to 0.1 here, once, so the total, weekly and monthly figures, the peak and the
@@ -214,12 +218,11 @@ export class DemandForecastService {
     const services = this.serviceDemand(inTraining, previousDays, forecastTotalRaw, window.days, trainingEnd);
     const basis: RequirementBasis = { totalBookings: 0, knownBookings: 0, fromAssignments: 0, fromBookingNotes: 0, totals: { trucks: 0, drivers: 0, helpers: 0 } };
     bookings.filter((b) => hasWindow && b.day >= trainingStart! && b.day <= window.end).forEach((b) => {
-      basis.totalBookings += 1;
-      const need = crewRequirement(b.notes, b.scheduledBooking);
-      if (!need) return;
-      basis.knownBookings += 1;
-      if (need.source === 'assignment') basis.fromAssignments += 1; else basis.fromBookingNotes += 1;
-      basis.totals.trucks += need.trucks; basis.totals.drivers += need.drivers; basis.totals.helpers += need.helpers;
+      basis.totalBookings += b.count;
+      if (!b.source) return;
+      basis.knownBookings += b.count;
+      if (b.source === 'assignment') basis.fromAssignments += b.count; else basis.fromBookingNotes += b.count;
+      basis.totals.trucks += b.count; basis.totals.drivers += Number(b.drivers) * b.count; basis.totals.helpers += Number(b.helpers) * b.count;
     });
     const vehicles = resourceData.vehicles && vehicleFilter ? resourceData.vehicles.filter((v) => v.id === vehicleFilter) : resourceData.vehicles;
     const resources = planResources({
@@ -275,7 +278,7 @@ export class DemandForecastService {
   }
 
   private serviceDemand(
-    training: { day: string; service: string; service_type: string | null }[],
+    training: { day: string; service: string; service_type: string | null; count: number }[],
     previousDays: { date: string }[],
     forecastTotal: number,
     forecastDays: number,
@@ -289,13 +292,13 @@ export class DemandForecastService {
     for (const booking of training) {
       const type = mapServiceType(booking.service_type, booking.service);
       const entry = stats.get(type) ?? { historical: 0, previous: 0, weight: 0 };
-      const weight = weightOf(booking.day);
-      entry.historical += 1;
+      const weight = weightOf(booking.day) * booking.count;
+      entry.historical += booking.count;
       entry.weight += weight;
-      if (booking.day >= previousStart) entry.previous += 1;
+      if (booking.day >= previousStart) entry.previous += booking.count;
       stats.set(type, entry);
       totalWeight += weight;
-      if (!type) unmappedNames.set(booking.service, (unmappedNames.get(booking.service) ?? 0) + 1);
+      if (!type) unmappedNames.set(booking.service, (unmappedNames.get(booking.service) ?? 0) + booking.count);
     }
     const previousLength = Math.max(1, previousDays.length);
     const forecastFor = (weight: number) => (totalWeight > 0 ? (weight / totalWeight) * forecastTotal : 0);
@@ -330,8 +333,34 @@ export class DemandForecastService {
     };
   }
 
-  /** Trucks, drivers, helpers and schedule assignments from the dispatch service, read with the Admin's own token. */
-  private async loadResources(authorization: string | undefined): Promise<{
+  /**
+   * Bookings from fetchStart to `until`, counted in the analytics database by day, service, cancellation
+   * and crew (spec bms/0034). The crew columns follow crewRequirement: a confirmed assignment with a truck
+   * gives 1 truck, its driver (0 or 1) and its helpers; otherwise the notes' "Welinc service resource" line.
+   */
+  private bookingGroups(fetchStart: string, until: string, vehicleFilter: string | null, garageFilter: string | null): Promise<BookingGroup[]> {
+    return this.prisma.$queryRaw<BookingGroup[]>`
+      SELECT g.day, g.service, g.service_type, g.cancelled, g.source, g.drivers, g.helpers, count(*)::int AS count
+      FROM (
+        SELECT left(b.date, 10) AS day, b.service, b.service_type, b.status ~* 'cancel' AS cancelled,
+          CASE WHEN sb.vehicle_id IS NOT NULL THEN 'assignment' WHEN note.m IS NOT NULL THEN 'booking-notes' END AS source,
+          CASE WHEN sb.vehicle_id IS NOT NULL THEN (CASE WHEN sb.driver_id IS NOT NULL THEN 1 ELSE 0 END)::text ELSE note.m[1] END AS drivers,
+          CASE WHEN sb.vehicle_id IS NOT NULL THEN coalesce(cardinality(sb.helper_ids), 0)::text ELSE note.m[2] END AS helpers
+        FROM bookings b
+        LEFT JOIN scheduled_bookings sb ON sb.booking_id = b.id
+        CROSS JOIN LATERAL (SELECT regexp_match(coalesce(b.notes, ''), ${CREW_NOTE_PATTERN}, 'i') AS m) note
+        WHERE b.deleted_at IS NULL AND b.date >= ${fetchStart} AND b.date <= ${until}
+          ${vehicleFilter ? Prisma.sql`AND sb.vehicle_id::text = ${vehicleFilter}` : Prisma.empty}
+          ${garageFilter ? Prisma.sql`AND sb.garage = ${garageFilter}` : Prisma.empty}
+      ) g
+      GROUP BY g.day, g.service, g.service_type, g.cancelled, g.source, g.drivers, g.helpers`;
+  }
+
+  /**
+   * Trucks, drivers, helpers, and the schedule assignments on the forecast days (the only days the
+   * resource plan reads; spec bms/0034), from the dispatch service with the Admin's own token.
+   */
+  private async loadResources(authorization: string | undefined, from: string, to: string): Promise<{
     vehicles: VehicleInput[] | null; drivers: CrewInput[] | null; helpers: CrewInput[] | null; assignments: AssignmentInput[] | null; error: string | null;
   }> {
     const base = this.config.get<string>('DISPATCH_API_URL') || 'http://127.0.0.1:3022';
@@ -346,7 +375,7 @@ export class DemandForecastService {
         get<VehicleInput[]>('/bms/config/vehicles'),
         get<CrewInput[]>('/bms/config/drivers'),
         get<CrewInput[]>('/bms/config/helpers'),
-        get<AssignmentInput[]>('/dispatch/assignments'),
+        get<AssignmentInput[]>(`/dispatch/assignments?${new URLSearchParams({ from, to })}`),
       ]);
       return { vehicles, drivers, helpers, assignments, error: null };
     } catch (error) {
@@ -357,7 +386,7 @@ export class DemandForecastService {
 
   /** Compares earlier saved forecasts with the bookings that actually happened in their forecast window. */
   private async evaluateSavedForecasts(
-    bookings: { day: string }[],
+    bookings: { day: string; count: number }[],
     context: { serviceFilter: string | null; vehicleFilter: string | null; garageFilter: string | null; fetchStart: string; today: string },
   ): Promise<SavedForecastEvaluation> {
     const none = (reason: string): SavedForecastEvaluation => ({ available: false, reason, evaluatedCount: 0, mae: null, mape: null, records: [] });
@@ -385,7 +414,7 @@ export class DemandForecastService {
       if (targetEnd >= context.today || targetStart < context.fetchStart) continue;
       const key = `${row.forecast_horizon}|${targetStart}|${targetEnd}`;
       if (latestByTarget.has(key)) continue;
-      const actual = bookings.filter((b) => b.day >= targetStart && b.day <= targetEnd).length;
+      const actual = sum(bookings.filter((b) => b.day >= targetStart && b.day <= targetEnd));
       const predicted = Number(row.predicted_bookings) || 0;
       latestByTarget.set(key, {
         id: row.id, generatedAt: new Date(row.generated_at).toISOString(), horizon: row.forecast_horizon, targetStart, targetEnd,
