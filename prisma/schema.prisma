@@ -87,3 +87,16 @@ model ProjectionRow {
  projectedAt DateTime @default(now()) @map("projected_at") @db.Timestamptz(6)
  @@map("bms_projection_rows")
 }
+
+// Spec bms/0036: Daily Sales rows, replaced by the projection on every run (migrations create the table).
+model SaleRow {
+  id           String  @id
+  bookingUuid  String  @map("booking_uuid") @db.Uuid
+  businessDate String  @map("business_date")
+  method       String
+  amount       Decimal @db.Decimal(12, 2)
+
+  @@index([businessDate])
+  @@index([bookingUuid])
+  @@map("bms_sales")
+}
