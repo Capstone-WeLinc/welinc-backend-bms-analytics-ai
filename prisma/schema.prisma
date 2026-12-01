@@ -60,6 +60,8 @@ model Booking {
   scheduledBooking ScheduledBooking?
 
   @@index([deleted_at])
+  // The forecast and the Operational Report count bookings by service date (spec bms/0034)
+  @@index([date])
   @@map("bookings")
 }
 
