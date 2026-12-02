@@ -2,14 +2,16 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../shared/prisma.service';
 import { DailyReportQueryDto, MonthlyReportQueryDto } from './periodic-report.dto';
+import { normalizeService } from '../operational/operational-report';
 
 /**
  * The Admin Reports page's Daily and Monthly reports, counted in the analytics database
  * (spec bms/0036): bookings, confirmed vehicles and the Daily Sales rows the projection keeps.
  *
  * The rules are the page's own (src/pages/admin/Reports.tsx before 0036):
- * - The Services filter matches the booking's service exactly; the Vehicle filter matches the
- *   vehicle on the booking's CONFIRMED assignment.
+ * - The Services filter matches as the Operational Report does, ignoring case, spaces and
+ *   punctuation (spec bms/0044); the Vehicle filter matches the vehicle on the booking's
+ *   CONFIRMED assignment.
  * - A booking's day is the first 10 characters of its `date`; "today" is Asia/Manila's.
  * - Cancelled means the status "Cancelled" (normalizeBookingStatus maps nothing else to it).
  * - A sales row belongs to its booking; its day is its business date. Revenue is every row's
@@ -173,10 +175,22 @@ export class PeriodicReportService {
       WHERE left(s.business_date, 10) >= ${from} AND left(s.business_date, 10) <= ${to} ${filters}`;
   }
 
-  /** The Services filter (exact service name) and the Vehicle filter (the confirmed assignment's vehicle). */
+  /** The Services filter (the Operational Report's rule, spec bms/0044) and the Vehicle filter (the confirmed assignment's vehicle). */
   private filters(query: DailyReportQueryDto) {
     const service = query.serviceId && query.serviceId !== 'All' ? query.serviceId : null;
     const vehicle = query.vehicleId && query.vehicleId !== 'All' ? query.vehicleId : null;
-    return Prisma.sql`${service ? Prisma.sql`AND b.service = ${service}` : Prisma.empty} ${vehicle ? Prisma.sql`AND sb.vehicle_id::text = ${vehicle}` : Prisma.empty}`;
+    return Prisma.sql`${service ? serviceMatches(service) : Prisma.empty} ${vehicle ? Prisma.sql`AND sb.vehicle_id::text = ${vehicle}` : Prisma.empty}`;
   }
+}
+
+/**
+ * Spec bms/0044: matchesService (operational-report.ts) in SQL. The booking's service or service
+ * type, letters only and in lower case, contains the filter's. So "Office Pull out" finds the
+ * bookings saved as "Office Pull Out", as the Operational Report always did.
+ */
+export function serviceMatches(serviceId: string) {
+  const key = (column: string) => Prisma.sql`regexp_replace(lower(coalesce(${Prisma.raw(column)}, '')), '[^a-z]', '', 'g')`;
+  const wanted = normalizeService(serviceId);
+  return Prisma.sql`AND ((${key('b.service')} <> '' AND strpos(${key('b.service')}, ${wanted}) > 0)
+    OR (${key('b.service_type')} <> '' AND strpos(${key('b.service_type')}, ${wanted}) > 0))`;
 }
