@@ -174,7 +174,7 @@ export function defaultRange(now = new Date()): { from: string; to: string } {
   return { from: start.toISOString().slice(0, 10), to };
 }
 
-const normalizeService = (value: string | null | undefined) => String(value ?? '').toLowerCase().replace(/[^a-z]/g, '');
+export const normalizeService = (value: string | null | undefined) => String(value ?? '').toLowerCase().replace(/[^a-z]/g, '');
 
 /** Matches booking service names such as "Office Pull out" and "Office Pull Out" to one filter value. */
 export function matchesService(booking: Partial<BookingInput>, serviceId: string | null | undefined): boolean {

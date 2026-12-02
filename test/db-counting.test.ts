@@ -127,7 +127,28 @@ test('Daily Report: today\'s bookings, payments by method and completed-through-
   assert.deepEqual(report.payments, { cash: 1500.5, bdo: 0, gcash: 2000, xendit: 0 });
   assert.deepEqual(report.completedFromSales, ['b2']);
   assert.equal(queries.length, 3);
-  assert.ok(queries.every((sql) => sql.includes('AND b.service = ') && !sql.includes('sb.vehicle_id::text =')), 'the Services filter is exact; "All" adds no filter');
+  assert.ok(queries.every((sql) => sql.includes('strpos(') && !sql.includes('sb.vehicle_id::text =')), 'the Services filter applies; "All" adds no filter');
+});
+
+// covers: spec bms/0044 (the Services filter matches as the Operational Report does)
+test('Daily and Monthly Reports: "Office Pull out" finds bookings saved as "Office Pull Out"', async () => {
+  const seen: unknown[][] = [];
+  const { prisma, queries } = fakeDatabase((_sql, values) => { seen.push(values); return []; });
+  const service = new PeriodicReportService(prisma as never);
+  await service.daily({ serviceId: 'Office Pull out', vehicleId: 'All' });
+  await service.monthly({ from: '2026-01-01', to: '2026-12-31', serviceId: 'Office Pull out', vehicleId: 'All' });
+  assert.ok(queries.length > 3);
+  for (const sql of queries) {
+    assert.ok(!sql.includes('b.service = '), 'no exact match');
+    // the booking's service or its service type, letters only and in lower case
+    assert.match(sql, /regexp_replace\(lower\(coalesce\(b\.service, ''\)\), '\[\^a-z\]', '', 'g'\)/);
+    assert.match(sql, /regexp_replace\(lower\(coalesce\(b\.service_type, ''\)\), '\[\^a-z\]', '', 'g'\)/);
+  }
+  assert.ok(seen.every((values) => values.includes('officepullout') && !values.includes('Office Pull out')), 'compared as "officepullout"');
+
+  const all = fakeDatabase(() => []);
+  await new PeriodicReportService(all.prisma as never).daily({ serviceId: 'All', vehicleId: 'All' });
+  assert.ok(all.queries.every((sql) => !sql.includes('strpos(')), '"All" adds no Services filter');
 });
 
 test('Monthly Report: trips, upcoming, statuses and sales are added up from grouped rows', async () => {
