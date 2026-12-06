@@ -63,12 +63,6 @@ export function validateEnv(
     result.TRUST_PROXY_HOPS > 10
   )
     invalid.push("TRUST_PROXY_HOPS");
-  if (
-    raw.BMS_BOOKING_HOST === "true" &&
-    (typeof raw.CUSTOMER_TRACKING_SECRET !== "string" ||
-      raw.CUSTOMER_TRACKING_SECRET.length < 32)
-  )
-    invalid.push("CUSTOMER_TRACKING_SECRET");
   if (invalid.length)
     throw new Error(
       "Invalid environment names: " + [...new Set(invalid)].join(", "),
