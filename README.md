@@ -31,7 +31,7 @@ its own `AUTH_CLIENT_PRIVATE_KEY`, and optional `GROQ_API_KEY`/`GROQ_MODEL`.
 It never inherits the backend's `bms` key. Compose supplies the owned database
 and internal BMS API addresses. Keep secret values out of source and logs. Without an AI key,
 deterministic forecasts remain available and AI interpretation reports that it
-is unconfigured. VMMS must serve its fleet API for live resource planning.
+is unconfigured. VMMMS must serve its fleet API for live resource planning.
 
 ```sh
 npm ci
