@@ -1,6 +1,6 @@
 name: Deploy
 
-# Staging deploy for a VMMS or BMS backend repo (docs/integration/hosting.md, "Deploying").
+# Staging deploy for a VMMMS or BMS backend repo (docs/integration/hosting.md, "Deploying").
 # Copy this file to .github/workflows/deploy.yml and edit only the `services` list below.
 #
 # It runs after your CI workflow (named "CI") passes on a push to development, on exactly that
@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Your health route through the suite gateway (change bms to vmms for a VMMS repo)
+      # Your health route through the suite gateway (change bms to vmms for a VMMMS repo)
       - name: Health through the gateway
         env:
           URL: ${{ vars.STAGING_API_URL }}/bms/health
