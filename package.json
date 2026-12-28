@@ -39,7 +39,7 @@
     "dotenv": "^17.4.2",
     "ts-node": "^10.9.2",
     "tsconfig-paths": "^4.2.0",
-    "typescript": "^5.7.3",
+    "typescript": "^7.1.2",
     "jest": "^30.0.0",
     "@types/jest": "^30.0.0",
     "ts-jest": "^29.4.15",
